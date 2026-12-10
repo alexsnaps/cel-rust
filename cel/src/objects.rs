@@ -1,11 +1,13 @@
-use crate::common::ast::{operators, ComprehensionExpr, EntryExpr, Expr};
+mod literals;
+
+use crate::common::ast::{operators, ComprehensionExpr, Expr};
 use crate::common::traits::{self, Indexer};
 use crate::common::types::bool::Bool;
-use crate::common::types::map;
-use crate::common::types::optional::{unwrap_optional, Unwrapped};
+use crate::common::types::optional::Unwrapped;
 use crate::common::types::*;
 use crate::common::value::{BuiltinRef, CowVal, FromVal, StaticVal, Val};
 use crate::context::Context;
+use crate::runtime::{allocation, Frame};
 use crate::{ExecutionError, Expression, FunctionContext};
 #[cfg(feature = "chrono")]
 use chrono::TimeZone;
@@ -1006,16 +1008,30 @@ impl TryFrom<Value> for Box<dyn Val> {
 impl Value {
     pub fn resolve_all(expr: &[Expression], ctx: &Context) -> ResolveResult {
         Self::with_frame(ctx, |ctx| {
+            // The list returned holds each value in a slot of its own.
+            if let Some(budget) = ctx.allocation_budget() {
+                let slots = size_of::<Value>() as u64 * expr.len() as u64;
+                budget.charge(slots)?;
+            }
             let mut res = Vec::with_capacity(expr.len());
             for expr in expr {
-                res.push(Self::resolve_val(expr, ctx)?.as_ref().try_into()?);
+                res.push(Self::returned(Self::resolve_val(expr, ctx)?, ctx)?);
             }
             Ok(Value::List(res.into()))
         })
     }
 
     pub fn resolve(expr: &Expression, ctx: &Context) -> ResolveResult {
-        Self::with_frame(ctx, |ctx| Self::resolve_val(expr, ctx)?.as_ref().try_into())
+        Self::with_frame(ctx, |ctx| {
+            Self::returned(Self::resolve_val(expr, ctx)?, ctx)
+        })
+    }
+
+    /// The `Value` an evaluation in `ctx` returns for `val`: a copy, charged to
+    /// its allocation budget, if any.
+    fn returned(val: CowVal<'_, '_>, ctx: &Context) -> ResolveResult {
+        allocation::charge_copy(ctx.allocation_budget(), val.as_ref())?;
+        val.as_ref().try_into()
     }
 
     /// Runs `f` within the evaluation frame of `ctx`, creating one if this is
@@ -1103,9 +1119,10 @@ impl Value {
                         visible: slots.elements.len(),
                         parent: frame,
                     };
-                    return Ok(CowVal::Owned(
-                        Value::resolve_in(body, ctx, Some(&block))?.into_owned(),
-                    ));
+                    return Ok(CowVal::Owned(allocation::into_owned(
+                        ctx.allocation_budget(),
+                        Value::resolve_in(body, ctx, Some(&block))?,
+                    )?));
                 }
                 // START OF SPECIAL CASES FOR operators::...
                 if call.args.len() == 3 && call.func_name == operators::CONDITIONAL {
@@ -1178,7 +1195,10 @@ impl Value {
                             let mut is_optional = call.func_name == operators::OPT_INDEX;
                             let value = Value::resolve_in(&call.args[0], ctx, frame)?;
 
-                            let value = match unwrap_optional(value) {
+                            let value = match allocation::unwrap_optional(
+                                value,
+                                ctx.allocation_budget(),
+                            )? {
                                 Unwrapped::NotOptional(value) => value,
                                 Unwrapped::Some(value) => {
                                     is_optional = true;
@@ -1188,16 +1208,21 @@ impl Value {
                             };
 
                             let index = Value::resolve_in(&call.args[1], ctx, frame)?;
-                            let result =
-                                index_into(value, index.as_ref(), &call.func_name, |value| {
+                            let result = index_into(
+                                value,
+                                index.as_ref(),
+                                &call.func_name,
+                                |value| {
                                     ExecutionError::overload_for_values(
                                         &call.func_name,
                                         [value, index.as_ref()],
                                         false,
                                     )
-                                });
+                                },
+                                ctx.allocation_budget(),
+                            );
                             return if is_optional {
-                                into_optional(result)
+                                into_optional(result, ctx.allocation_budget())
                             } else {
                                 result
                             };
@@ -1221,13 +1246,26 @@ impl Value {
                             // the operand is the target itself. A missing
                             // key/field maps to `Optional::none()` per
                             // cel-spec (mirrors OPT_INDEX semantics).
-                            let target = match unwrap_optional(operand) {
+                            let target = match allocation::unwrap_optional(
+                                operand,
+                                ctx.allocation_budget(),
+                            )? {
                                 Unwrapped::NotOptional(v) | Unwrapped::Some(v) => v,
                                 Unwrapped::None => return Ok(CowVal::owned(CelOptional::none())),
                             };
-                            return select_optional(target, field, "_?._", |value| {
-                                ExecutionError::overload_for_values("_?._", [value, field], false)
-                            });
+                            return select_optional(
+                                target,
+                                field,
+                                "_?._",
+                                |value| {
+                                    ExecutionError::overload_for_values(
+                                        "_?._",
+                                        [value, field],
+                                        false,
+                                    )
+                                },
+                                ctx.allocation_budget(),
+                            );
                         }
                         // END OF SPECIAL CASES
 
@@ -1235,18 +1273,11 @@ impl Value {
                         operators::ADD => {
                             let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
                             let rhs = Value::resolve_in(&call.args[1], ctx, frame)?;
-                            return Ok(CowVal::Owned(
-                                lhs.as_adder()
-                                    .ok_or_else(|| {
-                                        ExecutionError::unsupported_binary_operator(
-                                            "add",
-                                            lhs.as_ref(),
-                                            rhs.as_ref(),
-                                        )
-                                    })?
-                                    .add(rhs.as_ref())?
-                                    .into_owned(),
-                            ));
+                            return allocation::add(
+                                ctx.allocation_budget(),
+                                lhs.as_ref(),
+                                rhs.as_ref(),
+                            );
                         }
                         operators::SUBSTRACT => {
                             let lhs = Value::resolve_in(&call.args[0], ctx, frame)?;
@@ -1431,8 +1462,14 @@ impl Value {
                         }
                         let target = Value::resolve_in(target_expr, ctx, frame)?;
                         args.insert(0, target);
-                        if let Some(op) = ctx.env().find_op(&call.func_name, true, &args) {
-                            return op.call(args);
+                        if let Some(overload) =
+                            ctx.env().resolve_overload(&call.func_name, true, &args)
+                        {
+                            return allocation::call_overload(
+                                ctx.allocation_budget(),
+                                overload,
+                                args,
+                            );
                         }
                         let func = match ctx.get_function(&call.func_name) {
                             Some(func) => func,
@@ -1451,9 +1488,9 @@ impl Value {
                             }
                         };
                         let target = args.remove(0);
-                        let mut ctx =
+                        let mut ftx =
                             FunctionContext::new(&call.func_name, Some(target), ctx, args);
-                        (func)(&mut ctx)
+                        allocation::charge_created(ctx.allocation_budget(), (func)(&mut ftx)?)
                     }
                 }
             }
@@ -1482,65 +1519,20 @@ impl Value {
                 });
                 let Some(name) = name else {
                     let left = Value::resolve_in(select.operand.deref(), ctx, frame)?;
-                    return select_field(left, &select.field, select.test);
+                    return select_field(left, &select.field, select.test, ctx.allocation_budget());
                 };
                 let (mut value, fields) = ctx.resolve_qualified(&name)?;
                 for field in fields {
-                    value = select_field(value, field, false)?;
+                    value = select_field(value, field, false, ctx.allocation_budget())?;
                 }
                 if select.test {
-                    select_field(value, &select.field, true)
+                    select_field(value, &select.field, true, ctx.allocation_budget())
                 } else {
                     Ok(value)
                 }
             }
-            Expr::List(list_expr) => {
-                let mut list: Vec<Box<dyn Val + 'v>> = Vec::with_capacity(list_expr.elements.len());
-                for (idx, element) in list_expr.elements.iter().enumerate() {
-                    let value = Value::resolve_in(element, ctx, frame)?;
-                    if list_expr.optional_indices.contains(&idx) {
-                        match unwrap_optional(value) {
-                            Unwrapped::NotOptional(v) | Unwrapped::Some(v) => {
-                                list.push(v.into_owned())
-                            }
-                            Unwrapped::None => {}
-                        }
-                    } else {
-                        list.push(value.into_owned());
-                    }
-                }
-                Ok(CowVal::owned(CelList::from(list)))
-            }
-            Expr::Map(map_expr) => {
-                let mut map: HashMap<CelMapKey<'v>, Box<dyn Val + 'v>> =
-                    HashMap::with_capacity(map_expr.entries.len());
-                for entry in map_expr.entries.iter() {
-                    let (k, v, is_optional) = match &entry.expr {
-                        EntryExpr::StructField(_) => panic!("WAT?"),
-                        EntryExpr::MapEntry(e) => (&e.key, &e.value, e.optional),
-                    };
-                    let key: CelMapKey<'v> = Value::resolve_in(k, ctx, frame)?.try_into()?;
-                    let value = Value::resolve_in(v, ctx, frame)?;
-
-                    // An optional entry holding no value adds nothing, not even its key.
-                    let value = if is_optional {
-                        match unwrap_optional(value) {
-                            Unwrapped::NotOptional(v) | Unwrapped::Some(v) => Some(v),
-                            Unwrapped::None => None,
-                        }
-                    } else {
-                        Some(value)
-                    };
-
-                    if let Some(value) = value {
-                        if ctx.env().error_on_duplicate_map_keys() && map::has_key(&map, &key) {
-                            return Err(ExecutionError::DuplicateKey(Key::from(key).into()));
-                        }
-                        map.insert(key, value.into_owned());
-                    }
-                }
-                Ok(CowVal::owned(CelMap::from(map)))
-            }
+            Expr::List(list) => literals::list_literal(list, ctx, frame),
+            Expr::Map(map) => literals::map_literal(map, ctx, frame),
             Expr::Comprehension(comprehension) => {
                 let accu_init = Value::resolve_in(&comprehension.accu_init, ctx, frame)?;
                 let iter = Value::resolve_in(&comprehension.iter_range, ctx, frame)?;
@@ -1552,30 +1544,7 @@ impl Value {
                     frame,
                 )?))
             }
-            Expr::Struct(strct) => {
-                let name = strct.type_name.clone();
-                let struct_type = ctx
-                    .find_struct(&name)
-                    .ok_or(ExecutionError::UnexpectedType {
-                        got: name.to_owned(),
-                        want: "known struct".to_owned(),
-                    })?;
-                let mut fields = std::collections::BTreeMap::new();
-                for entry in &strct.entries {
-                    match &entry.expr {
-                        EntryExpr::StructField(expr) => {
-                            let f = expr.field.clone();
-                            fields.insert(f, Value::resolve_in(&expr.value, ctx, frame)?);
-                        }
-                        EntryExpr::MapEntry(entry) => {
-                            return Err(ExecutionError::InternalError(format!(
-                                "Expected struct_field_expr, got {entry:?}"
-                            )))
-                        }
-                    }
-                }
-                Ok(CowVal::Owned(struct_type.new_value(fields)?))
-            }
+            Expr::Struct(strct) => literals::struct_literal(strct, ctx, frame),
             Expr::Unspecified => panic!("Can't evaluate Unspecified Expr"),
         }
     }
@@ -1630,7 +1599,8 @@ impl<'b, 'v> BlockFrame<'b, 'v> {
                 visible: index,
                 ..*self
             };
-            Value::resolve_in(&self.slots[index], self.scope, Some(&view)).map(CowVal::into_owned)
+            Value::resolve_in(&self.slots[index], self.scope, Some(&view))
+                .and_then(|value| allocation::into_owned(self.scope.allocation_budget(), value))
         });
         Some(match value {
             Ok(value) => Ok(CowVal::Borrowed(value.as_ref())),
@@ -1931,19 +1901,20 @@ fn fold<'v>(
     frame: Option<&BlockFrame<'_, 'v>>,
 ) -> Result<Box<dyn Val + 'v>, ExecutionError> {
     let budget = ctx.frame();
+    let allocations = ctx.allocation_budget();
     let mut scope = ctx.new_inner_scope();
-    let mut accu = Accumulator::of(comprehension, accu_init, iter, &mut scope);
+    let mut accu = Accumulator::of(comprehension, accu_init, iter, &mut scope, allocations)?;
     let mut entries = Entries::of(comprehension, iter)?;
-    while entries.bind_next(&mut scope)? {
+    while entries.bind_next(&mut scope, allocations)? {
         if let Some(budget) = budget {
             budget.tick()?;
         }
         if !try_bool(Value::resolve_in(&comprehension.loop_cond, &scope, frame))? {
             break;
         }
-        accu.step(comprehension, &mut scope, frame)?;
+        accu.step(comprehension, &mut scope, frame, allocations)?;
     }
-    accu.finish(comprehension, scope, frame)
+    accu.finish(comprehension, scope, frame, allocations)
 }
 
 /// The names `comprehension` binds to each entry of its range.
@@ -1977,12 +1948,17 @@ impl<'c, 'v> Accumulator<'c, 'v> {
     /// The accumulator of `comprehension`, starting as `init`, for the range
     /// `iter`. A [`Generic`](Self::Generic) one binds `accu_var` in `scope`,
     /// unless an iteration variable shadows it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when copying `init` doesn't fit in the allocation budget, if any.
     fn of(
         comprehension: &'c ComprehensionExpr,
         init: CowVal<'_, 'v>,
         iter: &(dyn Val + 'v),
         scope: &mut Context<'_, 'v>,
-    ) -> Self {
+        allocations: Option<&Frame<'_>>,
+    ) -> Result<Self, ExecutionError> {
         // Mirror cel-go's optimization (see `folder.ResolveName` in
         // `cel-go/interpreter/interpretable.go`): when the accumulator starts
         // out as an empty list or map and the loop step only ever adds to it
@@ -1990,6 +1966,11 @@ impl<'c, 'v> Accumulator<'c, 'v> {
         // insert), build the result in a single preallocated `MutableList` or
         // `MutableMap` instead of paying an O(n) copy on every iteration
         // (`@result + [expr]`, `cel.@mapInsert(@result, k, v)`).
+        //
+        // With an allocation budget, room is made for the whole result up
+        // front only when each iteration adds to it, unguarded: room left
+        // unused would be held, uncharged, as long as the result is. Nor is
+        // it made for more than the budget has left.
         let size_hint = || {
             iter.as_sizer()
                 .map(|s| *s.size().inner() as usize)
@@ -2000,7 +1981,10 @@ impl<'c, 'v> Accumulator<'c, 'v> {
                 .downcast_ref::<CelList>()
                 .is_some_and(|list| list.inner().is_empty())
             {
-                return Self::List(step, MutableList::with_capacity(size_hint()));
+                let reserve = step.guard.is_none() || allocations.is_none();
+                let capacity = if reserve { size_hint() } else { 0 };
+                let capacity = allocation::list_capacity(allocations, capacity);
+                return Ok(Self::List(step, MutableList::with_capacity(capacity)));
             }
         }
         if let Some(step) = InsertStep::of(comprehension) {
@@ -2008,37 +1992,44 @@ impl<'c, 'v> Accumulator<'c, 'v> {
                 .downcast_ref::<CelMap>()
                 .is_some_and(|map| map.inner().is_empty())
             {
-                return Self::Map(step, MutableMap::with_capacity(size_hint()));
+                let one_each =
+                    step.guard.is_none() && matches!(step.insertion, Insertion::Entry { .. });
+                let reserve = one_each || allocations.is_none();
+                let capacity = if reserve { size_hint() } else { 0 };
+                let capacity = allocation::map_capacity(allocations, capacity);
+                return Ok(Self::Map(step, MutableMap::with_capacity(capacity)));
             }
         }
         let deferred = DeferredErrors::of(comprehension);
-        let init = init.into_owned();
+        let init = allocation::into_owned(allocations, init)?;
         if iter_vars(comprehension).any(|var| var == comprehension.accu_var) {
-            return Self::Generic {
+            return Ok(Self::Generic {
                 deferred,
                 shadowed: Some(init),
-            };
+            });
         }
         scope.add_variable_as_val(&comprehension.accu_var, init);
-        Self::Generic {
+        Ok(Self::Generic {
             deferred,
             shadowed: None,
-        }
+        })
     }
 
     /// Evaluates the loop step of `comprehension` in `scope`, where the
-    /// iteration variables are bound.
+    /// iteration variables are bound, charging what it copies to
+    /// `allocations`.
     fn step(
         &mut self,
         comprehension: &ComprehensionExpr,
         scope: &mut Context<'_, 'v>,
         frame: Option<&BlockFrame<'_, 'v>>,
+        allocations: Option<&Frame<'_>>,
     ) -> Result<(), ExecutionError> {
         match self {
             Self::Generic { deferred, shadowed } => {
                 let step = Value::resolve_in(&comprehension.loop_step, scope, frame);
                 if let Some(accu) = deferred.step(step)? {
-                    let accu = accu.into_owned();
+                    let accu = allocation::into_owned(allocations, accu)?;
                     match shadowed {
                         Some(shadowed) => *shadowed = accu,
                         None => scope.add_variable_as_val(&comprehension.accu_var, accu),
@@ -2047,18 +2038,25 @@ impl<'c, 'v> Accumulator<'c, 'v> {
             }
             Self::List(step, list) => {
                 if guard_holds(step.guard, scope, frame)? {
-                    list.extend(Value::resolve_in(step.items, scope, frame)?.as_ref())?;
+                    // `extend` copies the items, even those just created:
+                    // each is charged as it is, read once.
+                    let items = Value::resolve_in(step.items, scope, frame)?;
+                    allocation::extend_list(allocations, list, items.as_ref())?;
                 }
             }
             Self::Map(step, map) => {
                 if guard_holds(step.guard, scope, frame)? {
                     match step.insertion {
-                        Insertion::Entry { key, value } => map.insert(
-                            Value::resolve_in(key, scope, frame)?,
-                            Value::resolve_in(value, scope, frame)?,
-                        )?,
+                        Insertion::Entry { key, value } => {
+                            let key = Value::resolve_in(key, scope, frame)?;
+                            let value = Value::resolve_in(value, scope, frame)?;
+                            allocation::insert_entry(allocations, map, key, value)?;
+                        }
                         Insertion::Entries(entries) => {
-                            map.extend(Value::resolve_in(entries, scope, frame)?.as_ref())?
+                            // `extend` copies the entries, even those just
+                            // created: each is charged as it is, read once.
+                            let entries = Value::resolve_in(entries, scope, frame)?;
+                            allocation::extend_map(allocations, map, entries.as_ref())?;
                         }
                     }
                 }
@@ -2067,12 +2065,14 @@ impl<'c, 'v> Accumulator<'c, 'v> {
         Ok(())
     }
 
-    /// The value of `comprehension`, once its loop has ended in `scope`.
+    /// The value of `comprehension`, once its loop has ended in `scope`,
+    /// charging what it copies to `allocations`.
     fn finish(
         self,
         comprehension: &ComprehensionExpr,
         mut scope: Context<'_, 'v>,
         frame: Option<&BlockFrame<'_, 'v>>,
+        allocations: Option<&Frame<'_>>,
     ) -> Result<Box<dyn Val + 'v>, ExecutionError> {
         match self {
             Self::Generic { deferred, shadowed } => {
@@ -2085,7 +2085,10 @@ impl<'c, 'v> Accumulator<'c, 'v> {
                 if let Some(accu) = shadowed {
                     scope.add_variable_as_val(&comprehension.accu_var, accu);
                 }
-                Ok(Value::resolve_in(&comprehension.result, &scope, frame)?.into_owned())
+                allocation::into_owned(
+                    allocations,
+                    Value::resolve_in(&comprehension.result, &scope, frame)?,
+                )
             }
             Self::List(_, list) => Ok(Box::new(list.to_immutable())),
             Self::Map(_, map) => Ok(Box::new(map.to_immutable())),
@@ -2166,18 +2169,25 @@ impl<'b, 'v> Entries<'b, 'v> {
         }
     }
 
-    /// Binds the iteration variables in `scope` to the next entry. Returns
-    /// `false`, binding nothing, once there are no entries left.
+    /// Binds the iteration variables in `scope` to a copy of the next entry,
+    /// charged to `allocations`. Returns `false`, binding nothing, once there
+    /// are no entries left.
     ///
     /// # Errors
     ///
-    /// Fails when a map fails to look up one of its own keys.
-    fn bind_next(&mut self, scope: &mut Context<'_, 'v>) -> Result<bool, ExecutionError> {
+    /// Fails when a map fails to look up one of its own keys, and when the
+    /// copy doesn't fit in the allocation budget.
+    fn bind_next(
+        &mut self,
+        scope: &mut Context<'_, 'v>,
+        allocations: Option<&Frame<'_>>,
+    ) -> Result<bool, ExecutionError> {
         match self {
             Self::Elements { var, elements } => {
                 let Some(element) = elements.next() else {
                     return Ok(false);
                 };
+                allocation::charge_copy(allocations, element)?;
                 scope.add_variable_as_val(*var, element.clone_as_boxed());
             }
             Self::Indexed {
@@ -2189,6 +2199,7 @@ impl<'b, 'v> Entries<'b, 'v> {
                 let Some(element) = elements.next() else {
                     return Ok(false);
                 };
+                allocation::charge_copy(allocations, element)?;
                 scope.add_variable_as_val(*index_var, Box::new(CelInt::from(*next_index)));
                 scope.add_variable_as_val(*value_var, element.clone_as_boxed());
                 *next_index += 1;
@@ -2202,7 +2213,9 @@ impl<'b, 'v> Entries<'b, 'v> {
                 let Some(key) = keys.next() else {
                     return Ok(false);
                 };
-                let value = map.get(key)?.into_owned();
+                let value = allocation::lookup(*map, key, allocations)?;
+                let value = allocation::into_owned(allocations, value)?;
+                allocation::charge_copy(allocations, key)?;
                 scope.add_variable_as_val(*key_var, key.clone_as_boxed());
                 scope.add_variable_as_val(*value_var, value);
             }
@@ -2234,8 +2247,8 @@ fn call_function<'e, 'p, 'v>(
     ftx_name: &'e str,
     args: Vec<CowVal<'e, 'v>>,
 ) -> Result<CowVal<'e, 'v>, ExecutionError> {
-    if let Some(op) = ctx.env().find_op(name, false, &args) {
-        return op.call(args);
+    if let Some(overload) = ctx.env().resolve_overload(name, false, &args) {
+        return allocation::call_overload(ctx.allocation_budget(), overload, args);
     }
     let func = match ctx.get_function(name) {
         Some(func) => func,
@@ -2250,17 +2263,20 @@ fn call_function<'e, 'p, 'v>(
             return Err(ExecutionError::UndeclaredReference(name.to_owned().into()));
         }
     };
-    let mut ctx = FunctionContext::new(ftx_name, None, ctx, args);
-    (func)(&mut ctx)
+    let mut ftx = FunctionContext::new(ftx_name, None, ctx, args);
+    allocation::charge_created(ctx.allocation_budget(), (func)(&mut ftx)?)
 }
 
 /// Selects `field` on `left`, the already resolved operand of a select:
-/// `left.field`, or `has(left.field)` when `test` is set.
+/// `left.field`, or `has(left.field)` when `test` is set. On an optional, the
+/// field is copied into one, the copy charged to `budget`, if any, as is a
+/// value copied out of an optional sharing it.
 #[inline(always)]
 fn select_field<'b, 'v>(
     left: CowVal<'b, 'v>,
     field: &str,
     test: bool,
+    budget: Option<&Frame<'_>>,
 ) -> Result<CowVal<'b, 'v>, ExecutionError> {
     // borrows the field name from the AST
     let key: CelString = field.into();
@@ -2274,7 +2290,7 @@ fn select_field<'b, 'v>(
     // operand makes the whole qualifier chain optional. `has()`
     // (test=true) on the same shape returns Bool(false) when the
     // chain is empty.
-    let left = match unwrap_optional(left) {
+    let left = match allocation::unwrap_optional(left, budget)? {
         Unwrapped::NotOptional(left) => left,
         // Optional::none() short-circuits — the chain stops.
         Unwrapped::None => {
@@ -2294,29 +2310,36 @@ fn select_field<'b, 'v>(
         // `conformance/conformance_test.go:87`).
         Unwrapped::Some(inner) => {
             return if test {
-                has_field(inner.as_ref(), &key, no_such_key).map(bool)
+                has_field(inner.as_ref(), &key, no_such_key, budget).map(bool)
             } else {
                 // a non-container operand is an error, a missing
                 // key maps to `optional.none()`
                 if inner.as_indexer().is_none() {
                     return Err(no_such_key());
                 }
-                select_optional(inner, &key, "_._", |_| no_such_key())
+                select_optional(inner, &key, "_._", |_| no_such_key(), budget)
             };
         }
     };
 
     if test {
-        has_field(left.as_ref(), &key, || overload_error(left.as_ref())).map(bool)
+        has_field(
+            left.as_ref(),
+            &key,
+            || overload_error(left.as_ref()),
+            budget,
+        )
+        .map(bool)
     } else {
         let is_map = left.get_type().kind() == Kind::Map;
-        index_into(left, &key, "_._", |value| {
+        let missing = |value: &dyn Val| {
             if is_map {
                 no_such_key()
             } else {
                 overload_error(value)
             }
-        })
+        };
+        index_into(left, &key, "_._", missing, budget)
     }
 }
 
@@ -2330,11 +2353,12 @@ fn has_field(
     value: &dyn Val,
     field: &CelString,
     no_fields: impl FnOnce() -> ExecutionError,
+    budget: Option<&Frame<'_>>,
 ) -> Result<bool, ExecutionError> {
     if let Some(is_set) = field_is_set(value, field, "_._") {
         return is_set;
     }
-    match value.as_indexer().ok_or_else(no_fields)?.get(field) {
+    match allocation::lookup(value.as_indexer().ok_or_else(no_fields)?, field, budget) {
         Ok(_) => Ok(true),
         Err(ExecutionError::NoSuchKey(_)) => Ok(false),
         Err(error) => Err(error.with_lazy_overload_context(|| {
@@ -2366,18 +2390,23 @@ fn field_is_set(
 /// [`FieldTester`](traits::FieldTester), `optional.none()` if it says `field`
 /// isn't set, and `optional.of` the field otherwise, failing if it can't be
 /// read. Without one, the [`into_optional`] of reading it. `function` and
-/// `missing` are as for [`index_into`].
+/// `missing` are as for [`index_into`], and `budget` as for `into_optional`.
 fn select_optional<'b, 'v>(
     value: CowVal<'b, 'v>,
     field: &dyn Val,
     function: &str,
     missing: impl FnOnce(&dyn Val) -> ExecutionError,
+    budget: Option<&Frame<'_>>,
 ) -> Result<CowVal<'b, 'v>, ExecutionError> {
     match field_is_set(value.as_ref(), field, function).transpose()? {
         Some(false) => Ok(CowVal::owned(CelOptional::none())),
-        Some(true) => index_into(value, field, function, missing)
-            .map(|field| CowVal::owned(CelOptional::of(field.into_owned()))),
-        None => into_optional(index_into(value, field, function, missing)),
+        Some(true) => {
+            let field = index_into(value, field, function, missing, budget)?;
+            Ok(CowVal::owned(CelOptional::of(allocation::into_owned(
+                budget, field,
+            )?)))
+        }
+        None => into_optional(index_into(value, field, function, missing, budget), budget),
     }
 }
 
@@ -2385,11 +2414,17 @@ fn select_optional<'b, 'v>(
 /// plain one: `optional.none()` when there is nothing at `b`, which a missing
 /// key and an index out of bounds say. Any other failure stays one, as in
 /// cel-go: `a` can't be indexed with `b` at all.
+///
+/// A borrowed value is copied into the optional, the copy charged to `budget`,
+/// if any, where an owned one is moved into it.
 fn into_optional<'b, 'v>(
     result: Result<CowVal<'b, 'v>, ExecutionError>,
+    budget: Option<&Frame<'_>>,
 ) -> Result<CowVal<'b, 'v>, ExecutionError> {
     match result {
-        Ok(value) => Ok(CowVal::owned(CelOptional::of(value.into_owned()))),
+        Ok(value) => Ok(CowVal::owned(CelOptional::of(allocation::into_owned(
+            budget, value,
+        )?))),
         Err(ExecutionError::NoSuchKey(_) | ExecutionError::IndexOutOfBounds(_)) => {
             Ok(CowVal::owned(CelOptional::none()))
         }
@@ -2405,14 +2440,18 @@ fn into_optional<'b, 'v>(
 /// with a string) reports `function` applied to the types of `value` and `idx`.
 /// That error is only built when there is one.
 ///
-/// Only the built-in containers are known to be able to give up their
-/// elements; any other owned value is indexed in place and the element is
-/// copied out, so a `Val` need only implement [`Val::as_indexer`].
+/// Only lists and maps are known to be able to give up their elements: a
+/// struct copies its field out, as it shares it, and any other owned value is
+/// indexed in place and the element copied out, so a `Val` need only
+/// implement [`Val::as_indexer`]. The copy is charged to `budget`, if any, as
+/// is an element a value of the application's own type makes as it's looked
+/// up.
 fn index_into<'b, 'v>(
     value: CowVal<'b, 'v>,
     idx: &dyn Val,
     function: &str,
     missing: impl FnOnce(&dyn Val) -> ExecutionError,
+    budget: Option<&Frame<'_>>,
 ) -> Result<CowVal<'b, 'v>, ExecutionError> {
     let overload = |value_type: &Type| {
         ExecutionError::no_such_overload(
@@ -2424,26 +2463,30 @@ fn index_into<'b, 'v>(
         )
     };
     match value {
-        CowVal::Borrowed(v) => v
-            .as_indexer()
-            .ok_or_else(|| missing(v))?
-            .get(idx)
-            .map_err(|error| error.with_lazy_overload_context(|| overload(v.get_type()))),
+        CowVal::Borrowed(v) => {
+            let indexer = v.as_indexer().ok_or_else(|| missing(v))?;
+            allocation::lookup(indexer, idx, budget)
+                .map_err(|error| error.with_lazy_overload_context(|| overload(v.get_type())))
+        }
         CowVal::Owned(b) => {
             let indexer = b.as_indexer().ok_or_else(|| missing(b.as_ref()))?;
             if matches!(b.as_builtin(), BuiltinRef::Other) {
-                return indexer
-                    .get(idx)
-                    .map(|v| CowVal::Owned(v.into_owned()))
-                    .map_err(|error| error.with_lazy_overload_context(|| overload(b.get_type())));
+                let element = allocation::lookup(indexer, idx, budget)
+                    .map_err(|error| error.with_lazy_overload_context(|| overload(b.get_type())))?;
+                return allocation::into_owned(budget, element).map(CowVal::Owned);
             }
+            let copied = matches!(b.as_builtin(), BuiltinRef::Struct(_));
             // `b` is consumed below: keep what an error would need to say about it
             let value_type = b.get_type().to_owned();
-            b.into_indexer()
+            let element = b
+                .into_indexer()
                 .ok_or_else(|| overload(&value_type))?
                 .steal(idx)
-                .map(CowVal::Owned)
-                .map_err(|error| error.with_lazy_overload_context(|| overload(&value_type)))
+                .map_err(|error| error.with_lazy_overload_context(|| overload(&value_type)))?;
+            if copied {
+                allocation::charge_copy(budget, element.as_ref())?;
+            }
+            Ok(CowVal::Owned(element))
         }
     }
 }
@@ -2680,6 +2723,25 @@ mod tests {
     use crate::{objects::Key, Context, Env, ExecutionError, Program, ResolveResult, Value};
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn list_literal_takes_any_optional_indices() {
+        use crate::common::ast::{Expr, IdedExpr, ListExpr};
+        let program = Program::compile("[1, 2]").unwrap();
+        let Expr::List(list) = &program.expression().expr else {
+            unreachable!("a list literal")
+        };
+        // As an application can build it: indices repeated, and out of range.
+        let list = ListExpr::new_with_optionals(list.elements.clone(), vec![0, 0, 0, 7]);
+        let expr = IdedExpr {
+            id: program.expression().id,
+            expr: Expr::List(list),
+        };
+        assert_eq!(
+            Value::resolve(&expr, &Context::default()),
+            Ok(vec![1, 2].into())
+        );
+    }
 
     #[test]
     fn test_indexed_map_access() {

@@ -1,6 +1,6 @@
 use crate::common::{
-    decls::{FunctionDecl, Signature},
-    functions::{Function, Op},
+    decls::{FunctionDecl, OverloadDecl, PassThrough, Signature},
+    functions::{Function, Op, ResultSize},
     types::{self, Type},
     value::CowVal,
 };
@@ -398,16 +398,48 @@ impl Env {
         self.functions.get(name)
     }
 
-    /// The implementation of the overload a call of `name` with `args`
-    /// resolves to: a member overload's if `member_function`, with the target
-    /// as the first of `args`.
-    pub(crate) fn find_op(
+    /// The overload a call of `name` with `args` resolves to: a member
+    /// overload if `member_function`, with the target as the first of `args`.
+    pub(crate) fn resolve_overload(
         &self,
         name: &str,
         member_function: bool,
         args: &[CowVal<'_, '_>],
-    ) -> Option<&Op> {
-        self.functions.get(name)?.find_op(member_function, args)
+    ) -> Option<&OverloadDecl> {
+        self.functions.get(name)?.resolve(member_function, args)
+    }
+
+    /// Tells how large the result of a call of the overload `id` of `name`
+    /// will be: for an overload of this crate whose result can be much larger
+    /// than its arguments. See [`ResultSize`].
+    ///
+    /// # Panics
+    ///
+    /// When there's no such overload: it is declared first.
+    pub(crate) fn set_result_size(&mut self, name: &str, id: &str, result_size: ResultSize) {
+        self.overload_mut(name, id).set_result_size(result_size);
+    }
+
+    /// Says what of its arguments the overload `id` of `name`, one of this
+    /// crate's, returns as it was given: see [`PassThrough`].
+    ///
+    /// # Panics
+    ///
+    /// When there's no such overload: it is declared first.
+    pub(crate) fn set_passes_through(&mut self, name: &str, id: &str, passes: PassThrough) {
+        self.overload_mut(name, id).set_passes_through(passes);
+    }
+
+    /// The overload `id` of `name`.
+    ///
+    /// # Panics
+    ///
+    /// When there's no such overload.
+    fn overload_mut(&mut self, name: &str, id: &str) -> &mut OverloadDecl {
+        self.functions
+            .get_mut(name)
+            .and_then(|function| function.overload_mut(id))
+            .unwrap_or_else(|| panic!("no overload {id} of {name}"))
     }
 
     pub(crate) fn has_overload(&self, name: &str) -> bool {
@@ -1727,11 +1759,11 @@ mod tests {
         assert!(env.find_overload("f", &int()).is_some());
         assert!(env.find_overload("f", &string()).is_none());
         for args in [int, string] {
-            let op = env.find_op("f", false, &args()).unwrap();
+            let op = env.resolve_overload("f", false, &args()).unwrap().op();
             assert!(op.call(args()).is_ok());
-            assert!(env.find_op("f", true, &args()).is_none());
+            assert!(env.resolve_overload("f", true, &args()).is_none());
         }
-        assert!(env.find_op("g", false, &int()).is_none());
+        assert!(env.resolve_overload("g", false, &int()).is_none());
     }
 
     #[test]

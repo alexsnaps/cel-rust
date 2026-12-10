@@ -351,6 +351,17 @@ impl<'v> MutableMap<'v> {
     /// entry whose key the map already has. The entries before it stay
     /// inserted.
     pub fn extend(&mut self, entries: &(dyn Val + 'v)) -> Result<(), ExecutionError> {
+        self.extend_inspecting(entries, |_, _| Ok(()))
+    }
+
+    /// [`extend`](Self::extend), showing `inspect` each entry before it's
+    /// inserted, its key and the value read for it, and failing as soon as it
+    /// does.
+    pub(crate) fn extend_inspecting(
+        &mut self,
+        entries: &(dyn Val + 'v),
+        mut inspect: impl FnMut(&dyn Val, &dyn Val) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
         let not_a_map = || ExecutionError::UnexpectedType {
             got: entries.get_type().name().to_owned(),
             want: "map".to_owned(),
@@ -363,7 +374,9 @@ impl<'v> MutableMap<'v> {
         };
         let mut keys = keys.iter();
         while let Some(key) = keys.next() {
-            self.insert(CowVal::Borrowed(key), map.get(key)?)?;
+            let value = map.get(key)?;
+            inspect(key, value.as_ref())?;
+            self.insert(CowVal::Borrowed(key), value)?;
         }
         Ok(())
     }

@@ -9,7 +9,7 @@
 //!
 //! Each overload also declares what it returns, see [`Signature`], which no
 //! part of evaluation looks at.
-use crate::common::functions::{Function, Op};
+use crate::common::functions::{Function, Op, ResultSize};
 use crate::common::types::{Type, DYN_TYPE};
 use crate::common::value::{CowVal, Val};
 use crate::DeclarationError;
@@ -55,19 +55,31 @@ impl FunctionDecl {
     /// The implementation of the overload a call with `args` resolves to,
     /// see [`find_overload`](Self::find_overload).
     pub(crate) fn find_op(&self, member_function: bool, args: &[CowVal<'_, '_>]) -> Option<&Op> {
-        for overload in &self.overloads {
-            if overload.member_function == member_function
+        self.resolve(member_function, args)
+            .map(|overload| &overload.op)
+    }
+
+    /// The overload a call with `args` resolves to, see
+    /// [`find_overload`](Self::find_overload).
+    pub(crate) fn resolve(
+        &self,
+        member_function: bool,
+        args: &[CowVal<'_, '_>],
+    ) -> Option<&OverloadDecl> {
+        self.overloads.iter().find(|overload| {
+            overload.member_function == member_function
                 && args.len() == overload.arg_types.len()
                 && overload
                     .arg_types
                     .iter()
-                    .enumerate()
-                    .all(|(i, t)| t.is_assignable(args[i].as_ref()))
-            {
-                return Some(&overload.op);
-            }
-        }
-        None
+                    .zip(args)
+                    .all(|(t, arg)| t.is_assignable(arg.as_ref()))
+        })
+    }
+
+    /// The overload `id`, if there's one.
+    pub(crate) fn overload_mut(&mut self, id: &str) -> Option<&mut OverloadDecl> {
+        self.overloads.iter_mut().find(|overload| overload.id == id)
     }
 
     /// The function's overloads, in the order they were declared.
@@ -108,6 +120,8 @@ impl FunctionDecl {
             result_type,
             member_function,
             op,
+            result_size: None,
+            passes_through: PassThrough::Nothing,
         });
         Ok(())
     }
@@ -210,9 +224,55 @@ pub struct OverloadDecl {
     member_function: bool,
     //operand_traits: TraitSet,
     op: Op,
+    result_size: Option<ResultSize>,
+    passes_through: PassThrough,
+}
+
+/// What of its arguments an overload returns as it was given, moved when it
+/// was owned and borrowed when it was borrowed: what it then returns isn't
+/// new. That's a promise on what the overload does, which only this crate
+/// makes, about overloads it declares: it can't be checked on the result, as
+/// a value freed during the call can be allocated anew at the same address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassThrough {
+    /// Nothing: the result is new.
+    Nothing,
+    /// One of its arguments, or an optional of one. Only copying a borrowed
+    /// argument into the optional makes something new.
+    Argument,
+    /// The value its receiver, an optional, holds, or one of its other
+    /// arguments. Only copying the value out of the receiver makes something
+    /// new: the receiver borrowed, or sharing it.
+    ReceiverValue,
 }
 
 impl OverloadDecl {
+    /// The overload's implementation.
+    pub(crate) fn op(&self) -> &Op {
+        &self.op
+    }
+
+    /// How large the result of a call will be, if the overload says: see
+    /// [`ResultSize`].
+    pub(crate) fn result_size(&self) -> Option<ResultSize> {
+        self.result_size
+    }
+
+    /// Tells how large the result of a call will be: see [`ResultSize`].
+    pub(crate) fn set_result_size(&mut self, result_size: ResultSize) {
+        self.result_size = Some(result_size);
+    }
+
+    /// What of its arguments the overload returns as it was given.
+    pub(crate) fn passes_through(&self) -> PassThrough {
+        self.passes_through
+    }
+
+    /// Says what of its arguments the overload returns as it was given.
+    pub(crate) fn set_passes_through(&mut self, passes_through: PassThrough) {
+        self.passes_through = passes_through;
+    }
+
     /// The types of the arguments, in order. For a member overload, the first
     /// one is the type of the receiver.
     pub fn arg_types(&self) -> impl ExactSizeIterator<Item = &Type> {

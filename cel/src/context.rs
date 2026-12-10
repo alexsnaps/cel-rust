@@ -66,6 +66,9 @@ pub enum Context<'p, 'v> {
         resolver: Option<&'v dyn VariableResolver>,
         interrupt: Option<&'v dyn Interrupt>,
         frame: Option<Frame<'v>>,
+        /// The frame of the evaluation, when an outer scope holds it: looked
+        /// up once, as the scope is created, as it can't change after.
+        outer_frame: Option<&'p Frame<'v>>,
     },
 }
 
@@ -207,19 +210,36 @@ impl<'p, 'v> Context<'p, 'v> {
     }
 
     /// The [`Frame`] of the evaluation this context takes part in, if any.
+    ///
+    /// Looking it up doesn't walk the scopes: every check the evaluation makes
+    /// starts here.
+    #[inline]
     pub(crate) fn frame(&self) -> Option<&Frame<'v>> {
         match self {
             Context::Root { .. } => None,
-            Context::Child { frame, parent, .. } => frame.as_ref().or_else(|| parent.frame()),
+            Context::Child {
+                frame: Some(frame), ..
+            } => Some(frame),
+            Context::Child { outer_frame, .. } => *outer_frame,
         }
     }
 
+    /// The [`Frame`] of the evaluation this context takes part in, if it has an
+    /// allocation budget to charge.
+    #[inline]
+    pub(crate) fn allocation_budget(&self) -> Option<&Frame<'v>> {
+        self.frame().filter(|frame| frame.counts_allocations())
+    }
+
     /// Whether an evaluation with this context needs a [`Frame`]: whether
-    /// there is an iteration budget on the [`Env`], or an [`Interrupt`]
-    /// handle set. An evaluation that needs none runs without one, and pays
-    /// nothing for it.
+    /// there is an iteration or allocation budget on the [`Env`], or an
+    /// [`Interrupt`] handle set. An evaluation that needs none runs without
+    /// one, and pays nothing for it.
     pub(crate) fn needs_frame(&self) -> bool {
-        self.env().options().max_iterations() > 0 || self.interrupt().is_some()
+        let options = self.env().options();
+        options.max_iterations() > 0
+            || options.max_allocated_bytes() > 0
+            || self.interrupt().is_some()
     }
 
     /// Creates an inner scope carrying a fresh [`Frame`] for a new evaluation.
@@ -233,6 +253,7 @@ impl<'p, 'v> Context<'p, 'v> {
             resolver: None,
             interrupt: None,
             frame: Some(Frame::new(self.env().options(), self.interrupt())),
+            outer_frame: None,
         }
     }
 
@@ -482,6 +503,7 @@ impl<'p, 'v> Context<'p, 'v> {
             resolver: None,
             interrupt: None,
             frame: None,
+            outer_frame: self.frame(),
         }
     }
 

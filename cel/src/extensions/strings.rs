@@ -9,6 +9,7 @@ mod format;
 use super::{arg, iterable};
 use crate::common::types::{CelInt, CelList, CelString, LIST_TYPE, STRING_TYPE};
 use crate::common::value::{CowVal, Val};
+use crate::runtime::allocation::LIST_SLOT;
 use crate::{DeclarationError, Env, ExecutionError, Library};
 
 /// Adds the strings extension library to `env`: [`Strings`], with its default
@@ -68,8 +69,82 @@ impl Library for Strings {
         )?;
         crate::add_overload!(env, fn quote: (CelString) -> CelString, name = "strings.quote")?;
         crate::add_member_overload!(env, fn reverse: (CelString) -> CelString)?;
+        // A result much larger than the arguments is checked against the
+        // allocation budget before it's built.
+        env.set_result_size("join", "list.join()", join_size);
+        env.set_result_size("join", "list.join(string)", join_size);
+        env.set_result_size("replace", "string.replace(string,string)", replace_size);
+        env.set_result_size("replace", "string.replace(string,string,int)", replace_size);
+        env.set_result_size("split", "string.split(string)", split_size);
+        env.set_result_size("split", "string.split(string,int)", split_size);
         Ok(())
     }
+}
+
+/// The string `value` holds, if it holds one.
+fn string<'a>(value: &'a CowVal<'_, '_>) -> Option<&'a str> {
+    value
+        .downcast_ref::<CelString>()
+        .map(|string| string.inner())
+}
+
+/// The bytes `join` will make: those of its strings, and of a separator
+/// between each.
+fn join_size(args: &[CowVal<'_, '_>]) -> Option<u64> {
+    let (list, sep) = match args {
+        [list] => (list, ""),
+        [list, sep] => (list, string(sep)?),
+        _ => return None,
+    };
+    let mut items = list.as_iterable()?.iter();
+    let (mut count, mut bytes) = (0u64, 0u64);
+    while let Some(item) = items.next() {
+        count += 1;
+        bytes = bytes.saturating_add(item.downcast_ref::<CelString>()?.len() as u64);
+    }
+    let seps = count.saturating_sub(1).saturating_mul(sep.len() as u64);
+    Some(bytes.saturating_add(seps))
+}
+
+/// The bytes `replace` will make: those of the string, each occurrence
+/// replaced, or only the first `n` when `n` isn't negative.
+fn replace_size(args: &[CowVal<'_, '_>]) -> Option<u64> {
+    let (this, from, to, n) = match args {
+        [this, from, to] => (this, from, to, -1),
+        [this, from, to, n] => (this, from, to, *n.downcast_ref::<CelInt>()?.inner()),
+        _ => return None,
+    };
+    let (this, from, to) = (string(this)?, string(from)?, string(to)?);
+    let limit = usize::try_from(n).unwrap_or(usize::MAX);
+    let replaced = this.matches(from).take(limit).count() as u64;
+    // The occurrences don't overlap: they're no more than the string.
+    let kept = this.len() as u64 - replaced * from.len() as u64;
+    Some(kept.saturating_add(replaced.saturating_mul(to.len() as u64)))
+}
+
+/// What the list `split` will make counts: as many strings as parts, which
+/// together are the string but for the separators between them.
+fn split_size(args: &[CowVal<'_, '_>]) -> Option<u64> {
+    let (this, sep, n) = match args {
+        [this, sep] => (this, sep, -1),
+        [this, sep, n] => (this, sep, *n.downcast_ref::<CelInt>()?.inner()),
+        _ => return None,
+    };
+    let (this, sep) = (string(this)?, string(sep)?);
+    let limit = usize::try_from(n).unwrap_or(usize::MAX);
+    let parts = if sep.is_empty() {
+        this.chars().take(limit).count()
+    } else {
+        (this.matches(sep).take(limit.saturating_sub(1)).count() + 1).min(limit)
+    } as u64;
+    let bytes = match parts {
+        0 => 0,
+        _ if sep.is_empty() => this.len() as u64,
+        _ => this.len() as u64 - (parts - 1) * sep.len() as u64,
+    };
+    // Each part is a `string`, in a box in one of the list's slots.
+    let element = LIST_SLOT + size_of::<CelString>() as u64;
+    Some(parts.saturating_mul(element).saturating_add(bytes))
 }
 
 fn out_of_range(function: &str, idx: i64) -> ExecutionError {
@@ -337,6 +412,113 @@ mod tests {
     use crate::extensions::tests::OtherList;
     use crate::{Context, Env, ExecutionError, Program, Value};
     use std::sync::Arc;
+
+    mod result_size {
+        use super::super::*;
+        use crate::runtime::allocation::allocated_size;
+
+        fn string(s: &str) -> CowVal<'static, 'static> {
+            CowVal::owned(CelString::from(s.to_owned()))
+        }
+
+        fn int(n: i64) -> CowVal<'static, 'static> {
+            CowVal::owned(CelInt::from(n))
+        }
+
+        #[test]
+        fn of_replace_is_that_of_its_result() {
+            for (this, from, to, n) in [
+                ("aaaa", "a", "bb", -1),
+                ("aaaa", "a", "bb", 2),
+                ("aaaa", "a", "bb", 0),
+                ("aaa", "aa", "b", -1),
+                ("abc", "", "-", -1),
+                ("abc", "", "-", 2),
+                ("", "", "x", -1),
+                ("abc", "x", "yyy", -1),
+                ("héllo wörld", "ö", "o", -1),
+            ] {
+                let args = [string(this), string(from), string(to), int(n)];
+                let result = replace_n(
+                    &CelString::from(this),
+                    &CelString::from(from),
+                    &CelString::from(to),
+                    &CelInt::from(n),
+                );
+                let case = format!("{this:?}.replace({from:?}, {to:?}, {n})");
+                assert_eq!(replace_size(&args), Some(result.len() as u64), "{case}");
+                if n < 0 {
+                    assert_eq!(
+                        replace_size(&args[..3]),
+                        Some(result.len() as u64),
+                        "{case}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn of_split_is_that_of_its_result() {
+            for (this, sep, n) in [
+                ("a,b,c", ",", -1),
+                ("a,b,c", ",", 0),
+                ("a,b,c", ",", 1),
+                ("a,b,c", ",", 2),
+                ("a,b,c", ",", 9),
+                ("a,,b", ",,", -1),
+                ("aaaa", "aa", -1),
+                ("", ",", -1),
+                ("abc", "", -1),
+                ("abc", "", 2),
+                ("abc", "", 9),
+                ("", "", -1),
+                ("héllo", "", 2),
+            ] {
+                let args = [string(this), string(sep), int(n)];
+                let result = split_n(&CelString::from(this), &CelString::from(sep), &n.into());
+                let case = format!("{this:?}.split({sep:?}, {n})");
+                assert_eq!(split_size(&args), Some(allocated_size(&result)), "{case}");
+                if n < 0 {
+                    assert_eq!(
+                        split_size(&args[..2]),
+                        Some(allocated_size(&result)),
+                        "{case}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn of_join_is_that_of_its_result() {
+            for (items, sep) in [
+                (vec!["a", "bc"], "-"),
+                (vec![], "-"),
+                (vec!["x"], "---"),
+                (vec!["a", "b", "c"], ""),
+            ] {
+                let list: CelList = items
+                    .iter()
+                    .map(|s| Box::new(CelString::from(s.to_string())) as Box<dyn Val>)
+                    .collect::<Vec<_>>()
+                    .into();
+                let args = [CowVal::Borrowed(&list as &dyn Val), string(sep)];
+                let result = join_with(&list, sep).unwrap();
+                let case = format!("{items:?}.join({sep:?})");
+                assert_eq!(
+                    join_size(&args),
+                    Some(allocated_size(result.as_ref())),
+                    "{case}"
+                );
+            }
+        }
+
+        #[test]
+        fn is_not_told_for_arguments_of_other_types() {
+            assert_eq!(replace_size(&[int(1), string("a"), string("b")]), None);
+            assert_eq!(split_size(&[string("a"), int(1)]), None);
+            assert_eq!(join_size(&[int(1)]), None);
+        }
+    }
 
     #[test]
     fn adding_it_twice_registers_it_once() {

@@ -28,6 +28,11 @@ impl<'v> DefaultList<'v> {
     pub fn inner(&self) -> &[Box<dyn Val + 'v>] {
         &self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn capacity_for_test(&self) -> usize {
+        self.0.capacity()
+    }
 }
 
 impl<'v> Clone for DefaultList<'v> {
@@ -327,6 +332,16 @@ impl<'v> MutableList<'v> {
 
     /// Appends a copy of every element of `rhs`, which must be a list.
     pub fn extend(&mut self, rhs: &(dyn Val + 'v)) -> Result<(), ExecutionError> {
+        self.extend_inspecting(rhs, |_| Ok(()))
+    }
+
+    /// [`extend`](Self::extend), showing `inspect` each element before it's
+    /// copied, and failing as soon as it does.
+    pub(crate) fn extend_inspecting(
+        &mut self,
+        rhs: &(dyn Val + 'v),
+        mut inspect: impl FnMut(&dyn Val) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
         let mut items = rhs
             .as_iterable()
             .ok_or_else(|| ExecutionError::UnexpectedType {
@@ -335,6 +350,7 @@ impl<'v> MutableList<'v> {
             })?
             .iter();
         while let Some(item) = items.next() {
+            inspect(item)?;
             self.0.push(item.clone_as_boxed());
         }
         Ok(())

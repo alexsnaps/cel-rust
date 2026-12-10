@@ -28,6 +28,17 @@ pub struct Overload {
 /// [`Env::add_overload_with`](crate::Env::add_overload_with).
 pub type Function = for<'b, 'v> fn(Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError>;
 
+/// What the result of a call with these arguments will count against an
+/// evaluation's allocation budget, told before the call: for a function whose
+/// result can be much larger than its arguments, so that evaluation fails
+/// before building a result it has no room for. It's charged then, and
+/// anything the result turns out to hold beyond it once it's returned.
+///
+/// `None` when it can't tell, the arguments being of types it doesn't know:
+/// the result is then only charged once returned. See
+/// [`RuntimeOptions::with_max_allocated_bytes`](crate::RuntimeOptions::with_max_allocated_bytes).
+pub(crate) type ResultSize = for<'b, 'v> fn(&[CowVal<'b, 'v>]) -> Option<u64>;
+
 /// A closure implementing an overload, as a [`Function`] does.
 pub(crate) type Closure = dyn for<'b, 'v> Fn(Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError>
     + Send

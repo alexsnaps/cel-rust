@@ -245,6 +245,11 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
         super::noop,
     )
     .expect("Must be unique id");
+    env.set_passes_through(
+        "bytes",
+        "bytes_to_bytes",
+        crate::common::decls::PassThrough::Argument,
+    );
     crate::add_overload!(env, fn size: (Bytes) -> CelInt, id = "size_bytes")
         .expect("Must be unique id");
     crate::add_member_overload!(env, fn size: (Bytes) -> CelInt,

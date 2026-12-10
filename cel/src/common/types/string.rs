@@ -304,6 +304,11 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
         super::noop,
     )
     .expect("Must be unique id");
+    env.set_passes_through(
+        "string",
+        "string_to_string",
+        crate::common::decls::PassThrough::Argument,
+    );
     crate::add_overload!(env, fn string_from_bool: (CelBool) -> String,
         name = "string", id = "bool_to_string")
     .expect("Must be unique id");

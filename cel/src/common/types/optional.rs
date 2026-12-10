@@ -1,5 +1,5 @@
 use crate::common::ast::{operators, CallExpr, Expr, IdedExpr};
-use crate::common::decls::Signature;
+use crate::common::decls::{PassThrough, Signature};
 use crate::common::traits::Zeroer;
 use crate::common::types::{self, CelBool, Type, BOOL_TYPE, OPTIONAL_OF_V, PARAM_V};
 use crate::common::value::{Builtin, BuiltinRef, CowVal, Val};
@@ -124,6 +124,12 @@ impl<'v> Optional<'v> {
     /// The value, if there is one; the same as [`option`](Self::option).
     pub fn inner<'b>(&'b self) -> Option<&'b (dyn Val + 'v)> {
         self.option()
+    }
+
+    /// Whether the value is shared, so that taking it out of an owned
+    /// optional copies it.
+    pub(crate) fn shares_value(&self) -> bool {
+        matches!(self.0, Some(OptionalInternal::Arc(_)))
     }
 }
 
@@ -340,6 +346,20 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
         optional_or_value,
     )
     .expect("Must be unique");
+    // Each returns an argument, an optional of one, or the receiver's value.
+    for (name, id, passes) in [
+        ("optional.of", "optional_of", PassThrough::Argument),
+        (
+            "optional.ofNonZeroValue",
+            "optional_ofNonZeroValue",
+            PassThrough::Argument,
+        ),
+        ("or", "optional_or_optional", PassThrough::Argument),
+        ("value", "optional_value", PassThrough::ReceiverValue),
+        ("orValue", "optional_or_value", PassThrough::ReceiverValue),
+    ] {
+        env.set_passes_through(name, id, passes);
+    }
     env.add_macro(Macro::receiver("optMap", 2, |helper, target, args| {
         opt_map_macro(helper, target, args, true)
     }))

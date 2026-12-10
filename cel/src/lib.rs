@@ -219,6 +219,13 @@ pub enum ExecutionError {
     /// exceeded` aborts its evaluation.
     #[error("iteration budget of {limit} exceeded")]
     IterationBudgetExceeded { limit: u64 },
+    /// The values the evaluation creates would have taken more bytes than
+    /// allowed by [`RuntimeOptions::with_max_allocated_bytes`].
+    ///
+    /// This error is fatal: it is never absorbed by `||`, `&&`, `all`,
+    /// `exists`, or optional accessors, as the iteration budget's isn't.
+    #[error("allocation budget of {limit} bytes exceeded")]
+    AllocationBudgetExceeded { limit: u64 },
 }
 
 impl ExecutionError {
@@ -293,7 +300,9 @@ impl ExecutionError {
     pub(crate) fn is_fatal(&self) -> bool {
         matches!(
             self,
-            ExecutionError::Interrupted | ExecutionError::IterationBudgetExceeded { .. }
+            ExecutionError::Interrupted
+                | ExecutionError::IterationBudgetExceeded { .. }
+                | ExecutionError::AllocationBudgetExceeded { .. }
         )
     }
 

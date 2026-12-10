@@ -1,4 +1,4 @@
-use crate::common::decls::Signature;
+use crate::common::decls::{PassThrough, Signature};
 use crate::common::value::CowVal;
 use crate::ExecutionError;
 
@@ -16,6 +16,7 @@ pub(crate) fn stdlib(env: &mut crate::Env) {
     let signature = Signature::new(vec![super::PARAM_V]).returns(super::DYN_TYPE);
     env.add_overload("dyn", "to_dyn", signature, to_dyn)
         .expect("Must be unique id");
+    env.set_passes_through("dyn", "to_dyn", PassThrough::Argument);
 }
 
 #[cfg(test)]

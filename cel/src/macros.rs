@@ -684,7 +684,8 @@ mod tests {
         env.find_overload(name, &string_args(arity)).is_some()
     }
     fn member_name_registered(env: &Env, name: &str, arity: usize) -> bool {
-        env.find_op(name, true, &string_args(arity)).is_some()
+        env.resolve_overload(name, true, &string_args(arity))
+            .is_some()
     }
 
     #[test]
@@ -1041,8 +1042,9 @@ mod tests {
         let mut env = Env::default();
         crate::add_member_overload!(env, fn ping2: (CelString, CelString) -> CelInt).unwrap();
         let wrapper = env
-            .find_op("ping2", true, &[string_arg(), string_arg()])
-            .unwrap();
+            .resolve_overload("ping2", true, &[string_arg(), string_arg()])
+            .unwrap()
+            .op();
 
         assert_eq!(
             wrapper.call(vec![string_arg()]).err(),
